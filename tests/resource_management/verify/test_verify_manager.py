@@ -2043,3 +2043,35 @@ def test_verify_account_multiregion_fails_when_type_unenumerable_everywhere(
 
     assert result.success is False
     assert all(r.success is False for r in result.region_results)
+
+
+@mock_aws
+@patch("aws_bench.resource_management.verify.manager.make_scanner")
+def test_check_new_resources_passes_on_baseline_type_whose_lister_was_removed(mock_scanner_class):
+    """A baseline saved while a lister still ran keeps its type; verify must not fail on it.
+
+    Snapshots taken before migration-hub-refactor-spaces:list_environments was disabled list
+    AWS::RefactorSpaces::Environment as empty. With no lister left, the projected scan has no
+    entry for that type (not failed), so verify treats it as nothing to check.
+    """
+    from aws_bench.resource_management.fastscan.manager import FastScanManager
+    from aws_bench.resource_management.fastscan.models import FastScanResult
+
+    session = boto3.Session(region_name="us-east-1")
+    mock_scanner_class.return_value = MagicMock()
+    baseline_empty = {"AWS::RefactorSpaces::Environment", "AWS::S3::Bucket"}
+    raw = FastScanResult(empty={"s3:ListBuckets"})  # no refactor-spaces key: lister is gone
+    scan = FastScanManager.project(raw, sorted(baseline_empty))
+    assert "AWS::RefactorSpaces::Environment" not in scan.failed
+    assert "AWS::RefactorSpaces::Environment" not in scan.detected
+
+    manager = VerifyManager(session)
+    result = manager._check_new_resources(
+        baseline_resource_ids={},
+        baseline_failed={},
+        baseline_empty=baseline_empty,
+        precomputed_scan=scan,
+        enumerable_elsewhere=set(),
+    )
+
+    assert result is None

@@ -113,6 +113,10 @@ DISABLED_LISTERS: frozenset[tuple[str, str]] = frozenset(
         ("tnb", "ListSolFunctionPackages"),
         ("tnb", "ListSolNetworkInstances"),
         ("tnb", "ListSolNetworkPackages"),
+        # Migration Hub Refactor Spaces: closed to new customers, so ListEnvironments returns
+        # ForbiddenException in every region. That fails verify closed (no region enumerates it,
+        # so the cross-region tolerance can't apply). Not part of dataset resources.
+        ("migration-hub-refactor-spaces", "list_environments"),
     }
 )
 

@@ -65,6 +65,18 @@ def test_sagemaker_partner_apps_lister_is_disabled():
     assert ("sagemaker", "ListPartnerApps") not in {(x.service, x.op) for x in all_listers()}
 
 
+def test_refactor_spaces_list_environments_is_disabled():
+    """Refactor Spaces is closed to new customers: ListEnvironments is Forbidden in every region.
+
+    Left running, that permanent failure is in no region's enumerated set, so verify fails closed
+    on any baseline that tracked the type. This guards against re-enabling it.
+    """
+    key = ("migration-hub-refactor-spaces", "list_environments")
+    assert key in DISABLED_LISTERS
+    assert key not in {(x.service, x.op) for x in all_listers()}
+    assert "AWS::RefactorSpaces::Environment" not in cfn_type_pins().values()
+
+
 def test_region_skip_map_contract():
     # The only in-repo guard for the generated region_skip.py: keys are real listers, values
     # non-empty, and the map is op-level (s3:ListBuckets never skipped, unlike DirectoryBuckets).
