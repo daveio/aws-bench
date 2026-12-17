@@ -21,13 +21,18 @@ from harbor.agents.oracle import OracleAgent
 from harbor.trial.single_step import SingleStepTrial
 from harbor.trial.trial import Trial
 
+from aws_bench.constants import ALLOWED_REGIONS_PLACEHOLDER
 from aws_bench.dataset.models import RoleType, ScriptType
 from aws_bench.dataset.task_config import AwsBenchTask
-from aws_bench.exceptions import AccountContaminatedError
+from aws_bench.exceptions import AccountContaminatedError, StaleExportsError
+from aws_bench.resource_management.export_collector import ExportCollectionError
 from aws_bench.task import aws_trial
 from aws_bench.task.aws_trial import AwsBenchSingleStepTrial, AwsBenchTrial
 
 TASK_NAME = "org/my-task"
+
+# The real stale-exports check, kept before the autouse fixture stubs it out.
+_REAL_STALE_EXPORTS_CHECK = AwsBenchSingleStepTrial._raise_if_exports_stale
 
 
 @pytest.fixture(autouse=True)
@@ -41,6 +46,16 @@ def no_contamination(mocker):
     acct = mocker.MagicMock()
     acct.get_contaminated_accounts.return_value = []
     return mocker.patch("aws_bench.task.aws_trial.AccountManager", return_value=acct)
+
+
+@pytest.fixture(autouse=True)
+def no_stale_exports(mocker):
+    """Default the _prepare stale-exports check to clean so tests make no AWS call.
+
+    The real check re-collects CloudFormation/SSM exports from live accounts. The
+    dedicated tests below restore it and stub the collector instead.
+    """
+    return mocker.patch.object(AwsBenchSingleStepTrial, "_raise_if_exports_stale", AsyncMock())
 
 
 @pytest.fixture
@@ -886,6 +901,101 @@ async def test_prepare_skips_contamination_when_verify_env_false(tmp_path, mocke
 
     acct.get_contaminated_accounts.assert_not_called()
     base_prepare.assert_awaited_once()
+
+
+# --- stale-exports gate (exports re-collected per trial) -------------------
+
+ACCOUNT = "123456789012"
+
+
+def _stale_check_trial(tmp_path, mocker, *, cached, live):
+    """A trial with the real stale check and a collector returning ``live``."""
+    mocker.patch.object(
+        AwsBenchSingleStepTrial, "_raise_if_exports_stale", _REAL_STALE_EXPORTS_CHECK
+    )
+    collector = mocker.patch.object(aws_trial, "collect_account_exports", return_value=live)
+    trial = _make_trial(tmp_path, exports={"PRIMARY": cached})
+    trial.config.scenario_id = "scn-a"  # type: ignore[attr-defined]
+    return trial, collector
+
+
+@pytest.mark.asyncio
+async def test_prepare_blocks_on_renamed_export_before_agent_setup(tmp_path, mocker):
+    """RF-36: a reset renamed a stack's resource; the trial fails before the agent starts."""
+    trial, collector = _stale_check_trial(
+        tmp_path,
+        mocker,
+        cached={"LambdaName": "fn-TbKSvvurlMBW", ALLOWED_REGIONS_PLACEHOLDER: "us-east-1"},
+        live={ACCOUNT: {"LambdaName": "fn-2MFNaZvBzTnz"}},
+    )
+    base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    with pytest.raises(StaleExportsError) as excinfo:
+        await trial._prepare()
+
+    # Base _prepare (environment start, agent setup) never runs, so Harbor never
+    # sets agent_setup.started_at: downstream reports class this as infra.
+    base_prepare.assert_not_awaited()
+    collector.assert_called_once_with(targets={ACCOUNT: {"us-east-1"}})
+    assert excinfo.value.stale == [("PRIMARY", "LambdaName", "fn-TbKSvvurlMBW", "fn-2MFNaZvBzTnz")]
+    assert "fn-2MFNaZvBzTnz" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_stale_check_reports_missing_export(tmp_path, mocker):
+    """An export that disappeared is stale, reported as missing."""
+    trial, _ = _stale_check_trial(
+        tmp_path, mocker, cached={"BucketName": "b-1", "Kept": "k"}, live={ACCOUNT: {"Kept": "k"}}
+    )
+
+    with pytest.raises(StaleExportsError) as excinfo:
+        await trial._raise_if_exports_stale()
+
+    assert excinfo.value.stale == [("PRIMARY", "BucketName", "b-1", None)]
+    assert "missing" in str(excinfo.value)
+
+
+@pytest.mark.asyncio
+async def test_stale_check_passes_when_unchanged_or_only_new_exports(tmp_path, mocker):
+    """Unchanged exports pass; new live exports and the injected regions key are ignored."""
+    trial, _ = _stale_check_trial(
+        tmp_path,
+        mocker,
+        cached={"BucketName": "b-1", ALLOWED_REGIONS_PLACEHOLDER: "us-east-1"},
+        live={ACCOUNT: {"BucketName": "b-1", "BrandNew": "x"}},
+    )
+    base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    await trial._prepare()  # no raise
+
+    base_prepare.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_stale_check_fails_closed_when_collection_fails(tmp_path, mocker):
+    """If exports can't be re-collected, the trial fails before the agent starts."""
+    trial, collector = _stale_check_trial(tmp_path, mocker, cached={"BucketName": "b-1"}, live={})
+    collector.side_effect = ExportCollectionError([(ACCOUNT, "us-east-1", "AccessDenied")])
+    base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    with pytest.raises(ExportCollectionError):
+        await trial._prepare()
+
+    base_prepare.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_prepare_skips_stale_check_when_verify_env_false(tmp_path, mocker):
+    """With verify_env=False (--no-verify-env), exports are not re-collected."""
+    trial, collector = _stale_check_trial(
+        tmp_path, mocker, cached={"BucketName": "b-1"}, live={ACCOUNT: {}}
+    )
+    trial.config.verify_env = False  # type: ignore[attr-defined]
+    mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    await trial._prepare()  # no raise despite the missing export
+
+    collector.assert_not_called()
 
 
 # --- post-invoke runs once before the environment stops -------------------

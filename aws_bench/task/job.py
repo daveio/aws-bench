@@ -24,6 +24,7 @@ from harbor.models.trial.result import TrialResult
 
 from aws_bench.account_management.manager import AccountManager
 from aws_bench.cli.job_config import AwsBenchJobConfig
+from aws_bench.constants import ALLOWED_REGIONS_PLACEHOLDER
 from aws_bench.dataset.exceptions import ScenarioReferenceError
 from aws_bench.dataset.task_config import AwsBenchTask
 from aws_bench.logging.logger import build_console_handler, get_logger
@@ -33,13 +34,6 @@ from aws_bench.task.trial_config import AwsBenchTrialConfig
 from aws_bench.utils.retry import retrying_git_fetch
 
 logger = get_logger(__name__)
-
-# Reserved placeholder exposing the scenario's allowed regions to task
-# instructions as ``{{aws-bench-scenario-allowed-regions}}``. The ``aws-bench-``
-# prefix avoids collision with author CloudFormation/SSM exports. Hyphen (not
-# colon) so the key is a legal env-var name when a task declares it in
-# ``[verifier.env]`` to resolve the token in ground_truth.json too.
-ALLOWED_REGIONS_PLACEHOLDER = "aws-bench-scenario-allowed-regions"
 
 # Harbor's run-path modules (job, trial, queue, verifier) all log on this single
 # shared logger. We bridge it onto the aws-bench console handler so run lines share

@@ -30,6 +30,31 @@ class AccountContaminatedError(AWSBenchError):
         )
 
 
+class StaleExportsError(AWSBenchError):
+    """A trial's cached exports no longer match the live account.
+
+    Exports are collected once per job and seed every trial's prompt and grader
+    placeholders. If a reset rebuilt stacks under new names mid-job, later trials
+    would name resources that no longer exist. Raised at trial entry, before the
+    agent starts, so the trial counts as an environment failure, not the agent's.
+    Carries every stale export (``(tag, name, cached, live_or_None)``).
+    """
+
+    def __init__(self, scenario_id: str, stale: list[tuple[str, str, str, str | None]]) -> None:
+        """Build the error from the scenario and each stale export."""
+        self.scenario_id = scenario_id
+        self.stale = stale
+        lines = "; ".join(
+            f"{tag}/{name}: {cached!r} -> {'missing' if live is None else repr(live)}"
+            for tag, name, cached, live in stale
+        )
+        super().__init__(
+            f"Scenario '{scenario_id}' has {len(stale)} stale export(s) since the job "
+            f"collected them: {lines}. The account changed mid-job (e.g. a reset "
+            f"re-created stacks); re-run the job to collect fresh exports."
+        )
+
+
 class OperationCancelled(BaseException):
     """Raised at a cooperative checkpoint after a shutdown signal (Ctrl+C / SIGTERM).
 
