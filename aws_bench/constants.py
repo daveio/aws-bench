@@ -47,3 +47,10 @@ harbor.models.task.id.TASK_CACHE_DIR = TASK_CACHE_DIR
 DEFAULT_REGISTRY_URL = "https://raw.githubusercontent.com/aws-bench/aws-bench/main/registry.json"
 
 REGISTRY_CACHE_DIR = CACHE_DIR / "registry"
+
+# Reserved placeholder exposing the scenario's allowed regions to task
+# instructions as ``{{aws-bench-scenario-allowed-regions}}``. The ``aws-bench-``
+# prefix avoids collision with author CloudFormation/SSM exports. Hyphen (not
+# colon) so the key is a legal env-var name when a task declares it in
+# ``[verifier.env]`` to resolve the token in ground_truth.json too.
+ALLOWED_REGIONS_PLACEHOLDER = "aws-bench-scenario-allowed-regions"

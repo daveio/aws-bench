@@ -21,15 +21,21 @@ from harbor.models.trial.paths import TrialPaths
 from harbor.trial.single_step import SingleStepTrial
 
 from aws_bench.account_management.manager import AccountManager
+from aws_bench.constants import ALLOWED_REGIONS_PLACEHOLDER
 from aws_bench.dataset.models import RoleType, ScriptType
 from aws_bench.dataset.task_config import AwsBenchTask, ConcurrencyMode, PhaseScript
-from aws_bench.exceptions import AccountContaminatedError, OperationCancelled
+from aws_bench.exceptions import (
+    AccountContaminatedError,
+    OperationCancelled,
+    StaleExportsError,
+)
 from aws_bench.logging.logger import (
     FILE_FORMAT,
     DefaultPrefixFilter,
     ShortNameFormatter,
     log_context,
 )
+from aws_bench.resource_management.export_collector import collect_account_exports
 from aws_bench.scenario.events import ScenarioPhase
 from aws_bench.scenario.job_config import ScenarioTrialConfig
 from aws_bench.scenario.trial import ScenarioTrial
@@ -333,6 +339,30 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
                 scenario_id=self.config.scenario_id,
             )
 
+    async def _raise_if_exports_stale(self) -> None:
+        """Raise StaleExportsError if any cached export changed or disappeared.
+
+        Re-collects exports for this trial's accounts and regions only (blocking
+        boto3 calls, run off the loop) and compares them with the job-start slice
+        in ``config.exports``. New exports are ignored: no prompt names them. A
+        collector failure propagates, so the trial fails closed either way.
+        """
+        mapping = self.config.account_mapping
+        regions = set(self.config.regions)
+        targets = dict.fromkeys(mapping.values(), regions)
+        live = await asyncio.to_thread(collect_account_exports, targets=targets)
+        stale: list[tuple[str, str, str, str | None]] = []
+        for tag, account_id in mapping.items():
+            live_slice = live.get(account_id, {})
+            for name, cached in sorted(self.config.exports.get(tag, {}).items()):
+                if name == ALLOWED_REGIONS_PLACEHOLDER:
+                    continue  # injected by the job, not a collected export
+                current = live_slice.get(name)
+                if current != cached:
+                    stale.append((tag, name, cached, current))
+        if stale:
+            raise StaleExportsError(scenario_id=self.config.scenario_id, stale=stale)
+
     async def _prepare(self) -> None:
         """Seed placeholders, start the agent environment, run pre-invoke.
 
@@ -341,6 +371,8 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
         """
         if self.config.verify_env:
             await self._raise_if_contaminated()
+            # Exports are cached at job start; a mid-job reset can rename them.
+            await self._raise_if_exports_stale()
 
         # Fresh inner dict per tag so the pre-invoke merge below can't mutate the
         # shared self.config.exports.
