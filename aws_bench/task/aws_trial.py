@@ -130,6 +130,7 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
         self._aws_post_invoke_done = False
         # Gates post-invoke: skipped if setup never produced a running container.
         self._agent_container_started = False
+        self._refused_for: str | None = None
         self._account_manager = AccountManager()
         super().__init__(config, _task=_task)
 
@@ -163,6 +164,25 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
         with log_context(self.config.trial_name):
             result = await super().run()
             if self.config.concurrency_mode is ConcurrencyMode.MUTATING:
+                if self._agent_container_started:
+                    self.logger.info(
+                        "Running post-trial reset for %s: the trial ran in the account",
+                        self.config.scenario_id,
+                    )
+                elif self._refused_for is not None:
+                    self.logger.info(
+                        "Running post-trial reset for %s although the trial was refused "
+                        "(%s): the reset is what repairs the account",
+                        self.config.scenario_id,
+                        self._refused_for,
+                    )
+                else:
+                    self.logger.info(
+                        "Skipping post-trial reset for %s: the trial never started, so "
+                        "nothing changed the account",
+                        self.config.scenario_id,
+                    )
+                    return result
                 await self._reset_scenario_account()
             return result
 
@@ -339,29 +359,43 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
                 scenario_id=self.config.scenario_id,
             )
 
-    async def _raise_if_exports_stale(self) -> None:
-        """Raise StaleExportsError if any cached export changed or disappeared.
+    async def _refresh_stale_exports(
+        self, cached: dict[str, dict[str, str]]
+    ) -> dict[str, dict[str, str]]:
+        """Return ``cached`` with every changed export replaced by its live value.
 
         Re-collects exports for this trial's accounts and regions only (blocking
-        boto3 calls, run off the loop) and compares them with the job-start slice
-        in ``config.exports``. New exports are ignored: no prompt names them. A
-        collector failure propagates, so the trial fails closed either way.
+        boto3 calls, run off the loop). A changed export is healed and logged at
+        WARNING with its old and new value. A vanished export has no live value to
+        use, so it raises StaleExportsError. New exports are ignored: no prompt
+        names them. A collector failure propagates, so the trial fails closed.
         """
         mapping = self.config.account_mapping
         regions = set(self.config.regions)
         targets = dict.fromkeys(mapping.values(), regions)
         live = await asyncio.to_thread(collect_account_exports, targets=targets)
-        stale: list[tuple[str, str, str, str | None]] = []
+        healed = {tag: dict(values) for tag, values in cached.items()}
+        vanished: list[tuple[str, str, str, str | None]] = []
         for tag, account_id in mapping.items():
             live_slice = live.get(account_id, {})
-            for name, cached in sorted(self.config.exports.get(tag, {}).items()):
+            for name, old in sorted(cached.get(tag, {}).items()):
                 if name == ALLOWED_REGIONS_PLACEHOLDER:
-                    continue  # injected by the job, not a collected export
+                    continue
                 current = live_slice.get(name)
-                if current != cached:
-                    stale.append((tag, name, cached, current))
-        if stale:
-            raise StaleExportsError(scenario_id=self.config.scenario_id, stale=stale)
+                if current is None:
+                    vanished.append((tag, name, old, None))
+                elif current != old:
+                    self.logger.warning(
+                        "Export %s (%s) changed since job start: %s -> %s; using the live value",
+                        name,
+                        tag,
+                        old,
+                        current,
+                    )
+                    healed[tag][name] = current
+        if vanished:
+            raise StaleExportsError(scenario_id=self.config.scenario_id, stale=vanished)
+        return healed
 
     async def _prepare(self) -> None:
         """Seed placeholders, start the agent environment, run pre-invoke.
@@ -369,14 +403,18 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
         Pre-invoke needs the running container; if setup fails before the
         container starts, pre-invoke is skipped.
         """
+        exports = self.config.exports
         if self.config.verify_env:
-            await self._raise_if_contaminated()
-            # Exports are cached at job start; a mid-job reset can rename them.
-            await self._raise_if_exports_stale()
+            try:
+                await self._raise_if_contaminated()
+                exports = await self._refresh_stale_exports(exports)
+            except (AccountContaminatedError, StaleExportsError) as exc:
+                self._refused_for = type(exc).__name__
+                raise
 
         # Fresh inner dict per tag so the pre-invoke merge below can't mutate the
         # shared self.config.exports.
-        self._aws_placeholders = {tag: dict(v) for tag, v in self.config.exports.items()}
+        self._aws_placeholders = {tag: dict(v) for tag, v in exports.items()}
 
         await super()._prepare()
 
@@ -391,14 +429,14 @@ class AwsBenchSingleStepTrial(SingleStepTrial):
                 # Pre-invoke placeholders are deployed-resource identifiers, never
                 # credentials; logging them makes an unresolved {{...}} visible here
                 # rather than as an opaque downstream error.
-                self.logger.debug(
+                self.logger.info(
                     "Got %d placeholder(s) from pre-invoke: %s",
                     len(output),
                     ", ".join(f"{{{{{k}}}}}={v}" for k, v in sorted(output.items())),
                 )
                 self._aws_placeholders = update_placeholder_values(self._aws_placeholders, output)
             else:
-                self.logger.debug("No placeholders produced from pre-invoke script.")
+                self.logger.info("No placeholders produced from pre-invoke script.")
 
     async def _run_agent_phase(
         self, *, instruction: str, user: str | int | None = None, **kwargs

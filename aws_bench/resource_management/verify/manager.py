@@ -384,7 +384,7 @@ class VerifyManager:
             new_resources = probe.exclude_aws_managed(new_resources)
             excluded = before - count_resources(new_resources)
             if excluded:
-                logger.debug(f"Excluded {excluded} AWS-managed resource(s) from new-resource set")
+                logger.info(f"Excluded {excluded} AWS-managed resource(s) from new-resource set")
 
         # Drop resources whose deletion was deferred this run (e.g. a Lambda@Edge
         # function awaiting CloudFront replica teardown): a delete was issued, but the
@@ -395,7 +395,7 @@ class VerifyManager:
             new_resources = exclude_deferred(new_resources)
             deferred = before - count_resources(new_resources)
             if deferred:
-                logger.debug(f"Excluded {deferred} deferred (eventually-consistent) resource(s)")
+                logger.info(f"Excluded {deferred} deferred (eventually-consistent) resource(s)")
 
         # Drop /aws/lambda/<fn> log groups whose function is a baseline resource.
         # AWS auto-recreates them on every invoke, so a baseline function reset must
@@ -409,7 +409,7 @@ class VerifyManager:
             )
             tolerated_groups = before - count_resources(new_resources)
             if tolerated_groups:
-                logger.debug(
+                logger.info(
                     f"Excluded {tolerated_groups} baseline-Lambda log group(s) "
                     f"(auto-recreated byproduct of a baseline function)"
                 )
@@ -652,7 +652,7 @@ class VerifyManager:
             return self._merge_failures(failures)
 
         # All checks passed
-        logger.debug("All verification checks passed")
+        logger.info("All verification checks passed")
         return VerifyResult(success=True, reason="Account state matches post-setup baseline")
 
     @staticmethod
