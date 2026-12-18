@@ -1,6 +1,7 @@
 """Tests for StackRestorer."""
 
 import asyncio
+import logging
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import boto3
@@ -119,6 +120,25 @@ def test_attempt_drift_revert_handles_validation_error(restorer):
         result = asyncio.run(restorer._attempt_drift_revert("test-stack", baseline_drift))
 
     assert result is False
+
+
+@mock_aws
+def test_attempt_drift_revert_logs_why_the_changeset_was_refused(restorer, caplog):
+    error_response = {
+        "Error": {"Code": "ValidationError", "Message": "Stack is in UPDATE_ROLLBACK_FAILED state"}
+    }
+    error = botocore.exceptions.ClientError(error_response, "create_change_set")
+
+    with (
+        patch.object(restorer._cfn_client, "create_change_set", side_effect=error),
+        caplog.at_level(logging.INFO, logger="aws_bench.resource_management.reset.stack_restorer"),
+    ):
+        asyncio.run(restorer._attempt_drift_revert("test-stack", []))
+
+    [record] = [r for r in caplog.records if "Cannot create" in r.getMessage()]
+    assert record.levelno == logging.INFO
+    assert "[ValidationError]" in record.getMessage()
+    assert "UPDATE_ROLLBACK_FAILED" in record.getMessage()
 
 
 @mock_aws

@@ -31,8 +31,7 @@ from aws_bench.task.aws_trial import AwsBenchSingleStepTrial, AwsBenchTrial
 
 TASK_NAME = "org/my-task"
 
-# The real stale-exports check, kept before the autouse fixture stubs it out.
-_REAL_STALE_EXPORTS_CHECK = AwsBenchSingleStepTrial._raise_if_exports_stale
+_REAL_STALE_EXPORTS_REFRESH = AwsBenchSingleStepTrial._refresh_stale_exports
 
 
 @pytest.fixture(autouse=True)
@@ -55,7 +54,11 @@ def no_stale_exports(mocker):
     The real check re-collects CloudFormation/SSM exports from live accounts. The
     dedicated tests below restore it and stub the collector instead.
     """
-    return mocker.patch.object(AwsBenchSingleStepTrial, "_raise_if_exports_stale", AsyncMock())
+    return mocker.patch.object(
+        AwsBenchSingleStepTrial,
+        "_refresh_stale_exports",
+        AsyncMock(side_effect=lambda exports: exports),
+    )
 
 
 @pytest.fixture
@@ -176,6 +179,7 @@ def _make_trial(
     # __init__ is bypassed here; set the per-trial state it would establish.
     trial._aws_placeholders = {tag: dict(v) for tag, v in (exports or {}).items()}
     trial._aws_post_invoke_done = False
+    trial._refused_for = None
     # __init__ builds one AccountManager and reuses it for the _prepare gate.
     # Bypassed here, so establish it too — resolves to the autouse no_contamination
     # mock (clean by default); the gate tests inject their own onto the instance.
@@ -788,7 +792,7 @@ async def test_prepare_logs_resolved_placeholders(tmp_path, fake_creds, mocker):
     # (the %-args are formatted lazily, so reconstruct from the call).
     logged = "\n".join(
         call.args[0] % call.args[1:]
-        for call in trial.logger.debug.call_args_list  # type: ignore[attr-defined]
+        for call in trial.logger.info.call_args_list  # type: ignore[attr-defined]
     )
     assert "{{BucketName}}=from-pre-invoke" in logged
 
@@ -909,9 +913,9 @@ ACCOUNT = "123456789012"
 
 
 def _stale_check_trial(tmp_path, mocker, *, cached, live):
-    """A trial with the real stale check and a collector returning ``live``."""
+    """A trial with the real export refresh and a collector returning ``live``."""
     mocker.patch.object(
-        AwsBenchSingleStepTrial, "_raise_if_exports_stale", _REAL_STALE_EXPORTS_CHECK
+        AwsBenchSingleStepTrial, "_refresh_stale_exports", _REAL_STALE_EXPORTS_REFRESH
     )
     collector = mocker.patch.object(aws_trial, "collect_account_exports", return_value=live)
     trial = _make_trial(tmp_path, exports={"PRIMARY": cached})
@@ -920,44 +924,95 @@ def _stale_check_trial(tmp_path, mocker, *, cached, live):
 
 
 @pytest.mark.asyncio
-async def test_prepare_blocks_on_renamed_export_before_agent_setup(tmp_path, mocker):
-    """RF-36: a reset renamed a stack's resource; the trial fails before the agent starts."""
+async def test_prepare_heals_renamed_export_and_logs_old_and_new(tmp_path, mocker):
     trial, collector = _stale_check_trial(
         tmp_path,
         mocker,
-        cached={"LambdaName": "fn-TbKSvvurlMBW", ALLOWED_REGIONS_PLACEHOLDER: "us-east-1"},
-        live={ACCOUNT: {"LambdaName": "fn-2MFNaZvBzTnz"}},
+        cached={"LambdaName": "fn-old", ALLOWED_REGIONS_PLACEHOLDER: "us-east-1"},
+        live={ACCOUNT: {"LambdaName": "fn-new"}},
+    )
+    base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    await trial._prepare()
+
+    base_prepare.assert_awaited_once()
+    collector.assert_called_once_with(targets={ACCOUNT: {"us-east-1"}})
+    assert trial._aws_placeholders["PRIMARY"]["LambdaName"] == "fn-new"
+    assert trial._aws_placeholders["PRIMARY"][ALLOWED_REGIONS_PLACEHOLDER] == "us-east-1"
+    assert trial.config.exports["PRIMARY"]["LambdaName"] == "fn-old"
+    trial.logger.warning.assert_called_once()  # type: ignore[attr-defined]
+    args = trial.logger.warning.call_args.args  # type: ignore[attr-defined]
+    assert "changed since job start" in args[0]
+    assert args[1:] == ("LambdaName", "PRIMARY", "fn-old", "fn-new")
+    assert trial._refused_for is None
+
+
+@pytest.mark.asyncio
+async def test_healed_name_reaches_every_consumer(tmp_path, fake_creds, mocker):
+    mocker.patch.object(
+        AwsBenchSingleStepTrial, "_refresh_stale_exports", _REAL_STALE_EXPORTS_REFRESH
+    )
+    mocker.patch.object(
+        aws_trial, "collect_account_exports", return_value={ACCOUNT: {"LambdaName": "fn-new"}}
+    )
+    trial = _make_trial(
+        tmp_path,
+        exports={"PRIMARY": {"LambdaName": "fn-old"}},
+        pre_invoke=_phase(env={"FN": "{{LambdaName}}"}),
+        post_invoke=_phase(env={"FN": "{{LambdaName}}"}),
+        has_pre_script=True,
+        has_post_script=True,
+    )
+    trial.config.scenario_id = "scn-a"  # type: ignore[attr-defined]
+    runner = mocker.patch.object(aws_trial, "ScriptRunner", autospec=True)
+    runner.return_value.run = AsyncMock(return_value={})
+    mocker.patch.object(Trial, "_prepare", AsyncMock())
+    mocker.patch.object(Trial, "_stop_agent_environment", AsyncMock())
+
+    await trial._prepare()
+    await trial._stop_agent_environment()
+    script_envs = [call.kwargs["override_env"]["FN"] for call in runner.call_args_list]
+
+    seen: dict[str, str] = {}
+
+    async def fake_agent_phase(self, *, instruction, user=None, **kwargs):
+        seen["instruction"] = instruction
+        seen["oracle"] = self.agent._extra_env["FN"]
+
+    trial.task.config.solution = SimpleNamespace(env={"FN": "{{LambdaName}}"})  # type: ignore[attr-defined]
+    _as_oracle(trial)
+    mocker.patch.object(SingleStepTrial, "_run_agent_phase", fake_agent_phase)
+    await trial._run_agent_phase(instruction="Update {{LambdaName}}")
+
+    trial.task.config.verifier.env = {"FN": "{{LambdaName}}"}
+    async with trial._verifier_creds():
+        seen["verifier"] = trial.task.config.verifier.env["FN"]
+
+    assert script_envs == ["fn-new", "fn-new"]
+    assert seen == {"instruction": "Update fn-new", "oracle": "fn-new", "verifier": "fn-new"}
+
+
+@pytest.mark.asyncio
+async def test_prepare_refuses_when_an_export_vanished(tmp_path, mocker):
+    trial, _ = _stale_check_trial(
+        tmp_path,
+        mocker,
+        cached={"BucketName": "b-1", "LambdaName": "fn-old"},
+        live={ACCOUNT: {"LambdaName": "fn-new"}},
     )
     base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
 
     with pytest.raises(StaleExportsError) as excinfo:
         await trial._prepare()
 
-    # Base _prepare (environment start, agent setup) never runs, so Harbor never
-    # sets agent_setup.started_at: downstream reports class this as infra.
     base_prepare.assert_not_awaited()
-    collector.assert_called_once_with(targets={ACCOUNT: {"us-east-1"}})
-    assert excinfo.value.stale == [("PRIMARY", "LambdaName", "fn-TbKSvvurlMBW", "fn-2MFNaZvBzTnz")]
-    assert "fn-2MFNaZvBzTnz" in str(excinfo.value)
-
-
-@pytest.mark.asyncio
-async def test_stale_check_reports_missing_export(tmp_path, mocker):
-    """An export that disappeared is stale, reported as missing."""
-    trial, _ = _stale_check_trial(
-        tmp_path, mocker, cached={"BucketName": "b-1", "Kept": "k"}, live={ACCOUNT: {"Kept": "k"}}
-    )
-
-    with pytest.raises(StaleExportsError) as excinfo:
-        await trial._raise_if_exports_stale()
-
     assert excinfo.value.stale == [("PRIMARY", "BucketName", "b-1", None)]
     assert "missing" in str(excinfo.value)
+    assert trial._refused_for == "StaleExportsError"
 
 
 @pytest.mark.asyncio
 async def test_stale_check_passes_when_unchanged_or_only_new_exports(tmp_path, mocker):
-    """Unchanged exports pass; new live exports and the injected regions key are ignored."""
     trial, _ = _stale_check_trial(
         tmp_path,
         mocker,
@@ -966,14 +1021,15 @@ async def test_stale_check_passes_when_unchanged_or_only_new_exports(tmp_path, m
     )
     base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
 
-    await trial._prepare()  # no raise
+    await trial._prepare()
 
     base_prepare.assert_awaited_once()
+    trial.logger.warning.assert_not_called()  # type: ignore[attr-defined]
+    assert "BrandNew" not in trial._aws_placeholders["PRIMARY"]
 
 
 @pytest.mark.asyncio
 async def test_stale_check_fails_closed_when_collection_fails(tmp_path, mocker):
-    """If exports can't be re-collected, the trial fails before the agent starts."""
     trial, collector = _stale_check_trial(tmp_path, mocker, cached={"BucketName": "b-1"}, live={})
     collector.side_effect = ExportCollectionError([(ACCOUNT, "us-east-1", "AccessDenied")])
     base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
@@ -982,20 +1038,36 @@ async def test_stale_check_fails_closed_when_collection_fails(tmp_path, mocker):
         await trial._prepare()
 
     base_prepare.assert_not_awaited()
+    assert trial._refused_for is None
+
+
+@pytest.mark.asyncio
+async def test_prepare_records_contamination_refusal(tmp_path, mocker):
+    trial, collector = _stale_check_trial(
+        tmp_path, mocker, cached={"BucketName": "b-1"}, live={ACCOUNT: {"BucketName": "b-1"}}
+    )
+    trial._account_manager.get_contaminated_accounts.return_value = [ACCOUNT]  # type: ignore[attr-defined]
+    mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    with pytest.raises(AccountContaminatedError):
+        await trial._prepare()
+
+    assert trial._refused_for == "AccountContaminatedError"
+    collector.assert_not_called()
 
 
 @pytest.mark.asyncio
 async def test_prepare_skips_stale_check_when_verify_env_false(tmp_path, mocker):
-    """With verify_env=False (--no-verify-env), exports are not re-collected."""
     trial, collector = _stale_check_trial(
         tmp_path, mocker, cached={"BucketName": "b-1"}, live={ACCOUNT: {}}
     )
     trial.config.verify_env = False  # type: ignore[attr-defined]
     mocker.patch.object(Trial, "_prepare", AsyncMock())
 
-    await trial._prepare()  # no raise despite the missing export
+    await trial._prepare()
 
     collector.assert_not_called()
+    assert trial._aws_placeholders == {"PRIMARY": {"BucketName": "b-1"}}
 
 
 # --- post-invoke runs once before the environment stops -------------------
@@ -1161,7 +1233,99 @@ def _reset_ready_trial(tmp_path, *, mode):
     )
     trial.paths = SimpleNamespace(trial_dir=tmp_path / "trial")  # type: ignore[assignment]
     trial.logger = MagicMock()
+    trial._agent_container_started = True
+    trial._refused_for = None
     return trial
+
+
+def _info_messages(trial) -> list[str]:
+    return [call.args[0] for call in trial.logger.info.call_args_list]
+
+
+@pytest.mark.asyncio
+async def test_run_skips_reset_when_trial_never_started(tmp_path, mocker):
+    from aws_bench.dataset.task_config import ConcurrencyMode
+
+    trial = _reset_ready_trial(tmp_path, mode=ConcurrencyMode.MUTATING)
+    trial._agent_container_started = False
+    mocker.patch.object(SingleStepTrial, "run", AsyncMock(return_value=SimpleNamespace()))
+    reset = mocker.patch.object(trial, "_reset_scenario_account", AsyncMock())
+
+    await trial.run()
+
+    reset.assert_not_awaited()
+    assert any("Skipping post-trial reset" in m for m in _info_messages(trial))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("refusal", ["AccountContaminatedError", "StaleExportsError"])
+async def test_run_keeps_reset_for_refused_trial(tmp_path, mocker, refusal):
+    from aws_bench.dataset.task_config import ConcurrencyMode
+
+    trial = _reset_ready_trial(tmp_path, mode=ConcurrencyMode.MUTATING)
+    trial._agent_container_started = False
+    trial._refused_for = refusal
+    mocker.patch.object(SingleStepTrial, "run", AsyncMock(return_value=SimpleNamespace()))
+    reset = mocker.patch.object(trial, "_reset_scenario_account", AsyncMock())
+
+    await trial.run()
+
+    reset.assert_awaited_once_with()
+    message = trial.logger.info.call_args.args[0]  # type: ignore[attr-defined]
+    assert "although the trial was refused" in message
+    assert refusal in trial.logger.info.call_args.args  # type: ignore[attr-defined]
+
+
+async def _run_through_real_prepare(trial, mocker):
+    async def harbor_like_run(self):
+        try:
+            await self._prepare()
+        except Exception:  # noqa: BLE001
+            pass
+        return SimpleNamespace()
+
+    mocker.patch.object(SingleStepTrial, "run", harbor_like_run)
+    reset = mocker.patch.object(trial, "_reset_scenario_account", AsyncMock())
+    await trial.run()
+    return reset
+
+
+@pytest.mark.asyncio
+async def test_run_keeps_reset_when_real_prepare_refuses_a_vanished_export(tmp_path, mocker):
+    from aws_bench.dataset.task_config import ConcurrencyMode
+
+    trial, _ = _stale_check_trial(
+        tmp_path, mocker, cached={"BucketName": "b-1"}, live={ACCOUNT: {}}
+    )
+    trial.config.concurrency_mode = ConcurrencyMode.MUTATING  # type: ignore[attr-defined]
+    trial._agent_container_started = False
+    base_prepare = mocker.patch.object(Trial, "_prepare", AsyncMock())
+
+    reset = await _run_through_real_prepare(trial, mocker)
+
+    base_prepare.assert_not_awaited()
+    assert trial._refused_for == "StaleExportsError"
+    reset.assert_awaited_once_with()
+
+
+@pytest.mark.asyncio
+async def test_run_skips_reset_when_real_prepare_fails_before_the_container_starts(
+    tmp_path, mocker
+):
+    from aws_bench.dataset.task_config import ConcurrencyMode
+
+    trial, _ = _stale_check_trial(
+        tmp_path, mocker, cached={"BucketName": "b-1"}, live={ACCOUNT: {"BucketName": "b-1"}}
+    )
+    trial.config.concurrency_mode = ConcurrencyMode.MUTATING  # type: ignore[attr-defined]
+    trial._agent_container_started = False
+    mocker.patch.object(Trial, "_prepare", AsyncMock(side_effect=RuntimeError("image build")))
+
+    reset = await _run_through_real_prepare(trial, mocker)
+
+    assert trial._refused_for is None
+    reset.assert_not_awaited()
+    assert any("Skipping post-trial reset" in m for m in _info_messages(trial))
 
 
 @pytest.mark.asyncio
@@ -1178,6 +1342,7 @@ async def test_run_triggers_reset_for_mutating(tmp_path, mocker):
 
     assert result is bench_result
     reset.assert_awaited_once_with()
+    assert any("the trial ran in the account" in m for m in _info_messages(trial))
 
 
 @pytest.mark.asyncio

@@ -71,7 +71,7 @@ class StackRestorer:
             place; otherwise the outcome of the delete-for-re-setup fallback
             (DELETED_NEEDS_REDEPLOY / FAILED plus any force-abandoned resources).
         """
-        logger.debug(f"Attempting to fix drift for stack {stack_name}")
+        logger.info(f"{stack_name}: drift differs from baseline; trying an in-place drift revert")
 
         # Attempt 1: Drift revert
         if await self._attempt_drift_revert(stack_name, baseline_drift):
@@ -116,7 +116,11 @@ class StackRestorer:
             except botocore.exceptions.ClientError as e:
                 error_code = e.response.get("Error", {}).get("Code", "")
                 if error_code in ["ValidationError", "InvalidParameterValue"]:
-                    logger.debug(f"{stack_name}: Cannot create changeset")
+                    error_msg = e.response.get("Error", {}).get("Message", str(e))
+                    logger.info(
+                        f"{stack_name}: Cannot create a drift-revert changeset "
+                        f"[{error_code}]: {error_msg}; will delete for re-setup"
+                    )
                     return False
                 raise
 
@@ -125,7 +129,7 @@ class StackRestorer:
                 stack_name, change_set_name, baseline_drift
             )
             if changeset_result == ChangesetResult.ALREADY_BASELINE:
-                logger.debug(f"{stack_name}: Already at baseline, no revert needed")
+                logger.info(f"{stack_name}: Already at baseline, no revert needed")
                 return True
             elif changeset_result == ChangesetResult.FAILED:
                 return False
@@ -145,10 +149,10 @@ class StackRestorer:
                 )
                 return False
 
-            logger.debug(f"{stack_name}: Drift revert completed")
+            logger.info(f"{stack_name}: Drift revert completed; verifying against baseline")
 
             if await self._verify_drift_matches_baseline(stack_name, baseline_drift, retries=3):
-                logger.debug(f"{stack_name}: Successfully restored to baseline via drift revert")
+                logger.info(f"{stack_name}: Restored to baseline via drift revert")
                 return True
 
             logger.warning(
@@ -201,10 +205,15 @@ class StackRestorer:
         # already-baseline stack isn't treated as an error.
         reason = change_set.get("StatusReason", "").lower()
         if "didn't contain changes" in reason or "no updates are to be performed" in reason:
-            logger.debug(f"{stack_name}: No drift to revert")
+            logger.info(f"{stack_name}: Changeset is empty (no drift to revert)")
             matches_baseline = await self._verify_drift_matches_baseline(
                 stack_name, baseline_drift, retries=2
             )
+            if not matches_baseline:
+                logger.info(
+                    f"{stack_name}: Empty changeset but drift still differs from baseline; "
+                    "will delete for re-setup"
+                )
             return ChangesetResult.ALREADY_BASELINE if matches_baseline else ChangesetResult.FAILED
 
         logger.warning(f"{stack_name}: Changeset not created ({reason}), will delete for re-setup")
@@ -228,7 +237,7 @@ class StackRestorer:
             a successful delete with nothing abandoned.
         """
         try:
-            logger.debug(f"{stack_name}: Drift revert not possible; deleting for re-setup")
+            logger.info(f"{stack_name}: Drift revert not possible; deleting for re-setup")
 
             # Delete via CleanupManager
             deletion_result = await self._cleanup_mgr.cleanup_stack(stack_name)
@@ -237,7 +246,7 @@ class StackRestorer:
                 logger.error(f"{stack_name}: Deletion failed")
                 return ResetupDeletion(RestoreOutcome.FAILED)
 
-            logger.debug(
+            logger.info(
                 f"{stack_name}: Deletion succeeded; will be recreated by 'aws-bench env setup'"
             )
             abandoned = {
@@ -252,7 +261,7 @@ class StackRestorer:
             # ABSENT so setup recreates it — already-absent satisfies that, so
             # treat it as a successful delete rather than a reset-failing error.
             if "not found in any region" in str(e):
-                logger.debug(
+                logger.info(
                     f"{stack_name}: Already absent; will be recreated by 'aws-bench env setup'"
                 )
                 return ResetupDeletion(RestoreOutcome.DELETED_NEEDS_REDEPLOY)
@@ -293,6 +302,10 @@ class StackRestorer:
                         logger.debug(f"Drift detection failed, retrying... (attempt {attempt + 1})")
                         await asyncio.sleep(5)
                         continue
+                    logger.info(
+                        f"{stack_name}: Drift detection failed {retries} time(s); "
+                        "treating the stack as not at baseline"
+                    )
                     return False
 
                 # Compare drift - use utility function to get all drifts
@@ -300,13 +313,22 @@ class StackRestorer:
                     get_stack_resource_drifts, self._cfn_client, stack_name
                 )
 
-                return drifts_match(current_drift, baseline_drift)
+                if drifts_match(current_drift, baseline_drift):
+                    return True
+                logger.info(
+                    f"{stack_name}: Drift does not match baseline "
+                    f"({len(current_drift)} drift record(s) now, {len(baseline_drift)} in baseline)"
+                )
+                return False
 
             except Exception as e:
                 logger.debug(f"Drift verification attempt {attempt + 1} failed: {e}")
                 if attempt < retries - 1:
                     await asyncio.sleep(5)
                 else:
+                    logger.info(
+                        f"{stack_name}: Drift verification failed after {retries} attempt(s): {e}"
+                    )
                     return False
 
         return False

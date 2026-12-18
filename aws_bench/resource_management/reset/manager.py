@@ -94,7 +94,7 @@ class ResetManager:
                 operator to full cleanup + setup.
         """
         try:
-            logger.debug(f"Starting reset for account {account_id} in environment '{env_name}'")
+            logger.info(f"Starting reset for account {account_id} in environment '{env_name}'")
 
             snapshot = await asyncio.to_thread(self._verify_mgr.load_snapshot, env_name, account_id)
 
@@ -103,7 +103,7 @@ class ResetManager:
             # other regions aren't mistaken for "missing" (the baseline holds
             # all regions but each scan only sees one).
             regions = snapshot.regions or [self._verify_mgr.region_name or "us-east-1"]
-            logger.debug(f"Resetting across {len(regions)} region(s): {', '.join(regions)}")
+            logger.info(f"Resetting across {len(regions)} region(s): {', '.join(regions)}")
 
             # Regions are independent, so reset them concurrently under a bound.
             region_sem = asyncio.Semaphore(MAX_WORKERS_HEAVY)
@@ -318,7 +318,7 @@ class ResetManager:
             )
 
             if verify_result.success:
-                logger.debug("Already in baseline state, nothing to reset")
+                logger.info("Already in baseline state, nothing to reset")
                 return [], {}
 
             self._check_recoverable(verify_result)
@@ -456,7 +456,7 @@ class ResetManager:
         if not stack_names:
             return StackResetOutcome()
 
-        logger.debug("Stacks-first: deleting %d new stack(s) whole", len(stack_names))
+        logger.info("Stacks-first: deleting %d new stack(s) whole", len(stack_names))
         deleted_stacks: list[str] = []
         failed_stacks: list[str] = []
         abandoned: dict[str, list[dict]] = {}
@@ -466,7 +466,7 @@ class ResetManager:
             if deletion.outcome is RestoreOutcome.DELETED_NEEDS_REDEPLOY:
                 deleted_stacks.append(stack_name)
                 abandoned = self._merge_orphan_maps(abandoned, deletion.abandoned)
-                logger.debug("Stacks-first: deleted new stack '%s'", stack_name)
+                logger.info("Stacks-first: deleted new stack '%s'", stack_name)
             else:
                 failed_stacks.append(stack_name)
                 logger.error("Stacks-first: failed to delete new stack '%s'", stack_name)
@@ -699,20 +699,20 @@ class ResetManager:
         to_delete: list[str] = []
         for name, info in (verify_result.stack_status_failures or {}).items():
             if name in missing:
-                logger.debug(f"{name}: Stack missing, will be recreated by setup")
+                logger.info(f"{name}: Stack missing, will be recreated by setup")
                 continue
-            logger.debug(
+            logger.info(
                 f"{name}: Status mismatch (expected {info['expected']}, actual {info['actual']}), "
                 f"deleting for re-setup"
             )
             to_delete.append(name)
         for name in verify_result.drift_undetectable or []:
             if name not in missing and name not in to_delete:
-                logger.debug(f"{name}: Drift no longer detectable, deleting for re-setup")
+                logger.info(f"{name}: Drift no longer detectable, deleting for re-setup")
                 to_delete.append(name)
         for name in verify_result.template_mismatch_stacks or []:
             if name not in missing and name not in to_delete:
-                logger.debug(f"{name}: Template changed, deleting for re-setup")
+                logger.info(f"{name}: Template changed, deleting for re-setup")
                 to_delete.append(name)
 
         if not missing and not to_delete:
@@ -728,7 +728,7 @@ class ResetManager:
             if deletion.outcome is RestoreOutcome.DELETED_NEEDS_REDEPLOY:
                 deleted_stacks.append(stack_name)
                 abandoned = self._merge_orphan_maps(abandoned, deletion.abandoned)
-                logger.debug(f"Deleted (will re-setup): {stack_name}")
+                logger.info(f"Deleted (will re-setup): {stack_name}")
             else:
                 failed_stacks.append(stack_name)
                 logger.error(f"Failed to delete: {stack_name}")
@@ -740,7 +740,7 @@ class ResetManager:
                 suggestion="Run 'aws-bench env cleanup' for full reset",
             )
 
-        logger.debug(f"Phase 2: {len(deleted_stacks)} stack(s) will be recreated by setup")
+        logger.info(f"Phase 2: {len(deleted_stacks)} stack(s) will be recreated by setup")
         return StackResetOutcome(deleted_stacks=deleted_stacks, abandoned=abandoned)
 
     async def _restore_drifted_stacks(
@@ -782,7 +782,7 @@ class ResetManager:
             logger.debug("Phase 3: All drifted stacks already handled by status fix, skipping")
             return StackResetOutcome()
 
-        logger.debug(f"Phase 3: Fixing drift on {len(drift_stacks)} stack(s)")
+        logger.info(f"Phase 3: Fixing drift on {len(drift_stacks)} stack(s)")
 
         # Independent stacks, each a heavy CFN mutation — restore concurrently
         # under a small bound to protect the account+region throttle bucket.
@@ -812,17 +812,17 @@ class ResetManager:
                 raise result
             stack_name, deletion = result
             if deletion.outcome is RestoreOutcome.RESTORED:
-                logger.debug(f"Restored: {stack_name}")
+                logger.info(f"Restored: {stack_name}")
             elif deletion.outcome is RestoreOutcome.DELETED_NEEDS_REDEPLOY:
                 deleted_stacks.append(stack_name)
                 abandoned = self._merge_orphan_maps(abandoned, deletion.abandoned)
-                logger.debug(f"Deleted (will re-setup): {stack_name}")
+                logger.info(f"Deleted (will re-setup): {stack_name}")
             else:
                 failed_stacks.append(stack_name)
-                logger.debug(f"Failed: {stack_name}")
+                logger.info(f"Failed: {stack_name}")
 
         if failed_stacks:
-            logger.debug(f"Restoring stacks: {len(failed_stacks)} stack(s) failed")
+            logger.info(f"Restoring stacks: {len(failed_stacks)} stack(s) failed")
             raise ResetFailure(
                 reason=f"Failed to restore {len(failed_stacks)} stack(s) to baseline",
                 details={"failed_stacks": failed_stacks},
@@ -830,9 +830,9 @@ class ResetManager:
             )
 
         if deleted_stacks:
-            logger.debug(f"Restoring stacks: {len(deleted_stacks)} stack(s) deleted for re-setup")
+            logger.info(f"Restoring stacks: {len(deleted_stacks)} stack(s) deleted for re-setup")
         else:
-            logger.debug("Restoring stacks: all stacks restored successfully")
+            logger.info("Restoring stacks: all stacks restored successfully")
         return StackResetOutcome(deleted_stacks=deleted_stacks, abandoned=abandoned)
 
     @staticmethod

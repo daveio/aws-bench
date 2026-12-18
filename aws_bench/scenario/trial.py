@@ -1025,7 +1025,7 @@ class ScenarioTrial:
         # is_clean covers only framework cleanup, not the cleanup.sh failure held by the caller.
         # Keep the baselines a re-run needs rather than delete them on a half-failed cleanup.
         if script_failed:
-            logger.debug("cleanup script failed; keeping baselines for re-run")
+            logger.info("cleanup script failed; keeping baselines for re-run")
             return
 
         await self._delete_snapshots_after_cleanup()
