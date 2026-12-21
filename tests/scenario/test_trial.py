@@ -1743,3 +1743,89 @@ def test_verify_resolved_phase_env_wins_over_creds(tmp_path, fake_container, fak
     ):
         asyncio.run(trial.run(ScenarioPhase.VERIFY))
     assert fake_container.run_phase.await_args.kwargs["env"]["MANAGEMENT_ROLE"] == "from-export"
+
+
+# -- Lake Formation admin during deploy (preexisting mode) ------------------
+
+
+@pytest.mark.parametrize(
+    ("active", "phase", "watched"),
+    [
+        (True, ScenarioPhase.DEPLOY, True),
+        (True, ScenarioPhase.VERIFY, False),
+        (False, ScenarioPhase.DEPLOY, False),
+    ],
+)
+def test_lakeformation_watcher_runs_only_for_deploy_in_preexisting_mode(
+    tmp_path, fake_container, fake_creds, active, phase, watched
+):
+    config = MagicMock()
+    config.runner_role = "AWSBenchRunner"
+    watcher = MagicMock()
+    watcher.watch = AsyncMock()
+    watcher.report.return_value = []
+    trial = _build_trial(tmp_path, fake_container, fake_creds)
+
+    with (
+        patch(
+            "aws_bench.scenario.trial.active_account_config",
+            return_value=(config, tmp_path / "accounts.yaml") if active else None,
+        ),
+        patch("aws_bench.scenario.trial.RunnerAdminWatcher", return_value=watcher) as cls,
+    ):
+        result = asyncio.run(trial.run(phase))
+
+    assert result.success
+    if watched:
+        args = cls.call_args.args
+        assert list(args[1]) == ["111111111111"]
+        assert list(args[2]) == ["us-east-1"]
+        assert args[3] == "AWSBenchRunner"
+        watcher.watch.assert_awaited_once()
+        watcher.report.assert_called_once_with(deploy_failed=False)
+    else:
+        cls.assert_not_called()
+
+
+def test_lakeformation_report_is_told_when_deploy_fails(tmp_path, fake_container, fake_creds):
+    fake_container.run_phase = AsyncMock(return_value=ExecResult(exit_code=1, stdout="boom\n"))
+    config = MagicMock()
+    config.runner_role = "AWSBenchRunner"
+    watcher = MagicMock()
+    watcher.watch = AsyncMock()
+    watcher.report.return_value = []
+    trial = _build_trial(tmp_path, fake_container, fake_creds)
+
+    with (
+        patch(
+            "aws_bench.scenario.trial.active_account_config",
+            return_value=(config, tmp_path / "accounts.yaml"),
+        ),
+        patch("aws_bench.scenario.trial.RunnerAdminWatcher", return_value=watcher),
+    ):
+        result = asyncio.run(trial.run(ScenarioPhase.DEPLOY))
+
+    assert not result.success
+    watcher.report.assert_called_once_with(deploy_failed=True)
+
+
+def test_lakeformation_report_failure_does_not_mask_the_deploy_result(
+    tmp_path, fake_container, fake_creds
+):
+    config = MagicMock()
+    config.runner_role = "AWSBenchRunner"
+    watcher = MagicMock()
+    watcher.watch = AsyncMock()
+    watcher.report.side_effect = RuntimeError("lf down")
+    trial = _build_trial(tmp_path, fake_container, fake_creds)
+
+    with (
+        patch(
+            "aws_bench.scenario.trial.active_account_config",
+            return_value=(config, tmp_path / "accounts.yaml"),
+        ),
+        patch("aws_bench.scenario.trial.RunnerAdminWatcher", return_value=watcher),
+    ):
+        result = asyncio.run(trial.run(ScenarioPhase.DEPLOY))
+
+    assert result.success

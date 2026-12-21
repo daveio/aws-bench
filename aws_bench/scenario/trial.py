@@ -22,6 +22,7 @@ from harbor.models.trial.result import ExceptionInfo, TimingInfo
 
 from aws_bench.account_management.constants import ORG_ACCESS_ROLE
 from aws_bench.account_management.manager import AccountManager
+from aws_bench.account_management.preexisting import active_account_config
 from aws_bench.exceptions import AccountContaminatedError, OperationCancelled
 from aws_bench.logging.logger import file_logging, get_logger
 from aws_bench.resource_management.exceptions import (
@@ -38,6 +39,7 @@ from aws_bench.resource_management.snapshot.models import (
 )
 from aws_bench.scenario.config import EnvironmentConfig
 from aws_bench.scenario.container import (
+    ExecResult,
     ScenarioContainer,
     sanitize_container_name,
     sanitize_image_tag,
@@ -53,6 +55,7 @@ from aws_bench.scenario.exceptions import (
     VerifyFailedError,
 )
 from aws_bench.scenario.job_config import ScenarioTrialConfig
+from aws_bench.scenario.lakeformation_admin import RunnerAdminWatcher
 from aws_bench.scenario.results import ScenarioHookEvent, ScenarioTrialResult
 from aws_bench.scenario.scenario import Scenario
 from aws_bench.scenario.trial_paths import ScenarioJobPaths, ScenarioTrialPaths
@@ -391,9 +394,7 @@ class ScenarioTrial:
             # while it runs; log start/finish so a long phase isn't mistaken for a hang.
             logger.debug("Running %s script in container (timeout %.0fs)", phase.value, timeout)
             try:
-                exec_result = await self._container.run_phase(
-                    phase, env=phase_env, timeout_sec=timeout
-                )
+                exec_result = await self._run_phase_script(phase, phase_env, timeout)
             except TimeoutError as exc:
                 # Name the timeout so the recorded failure says which phase and budget.
                 raise PhaseTimeoutError(phase=phase, timeout_sec=timeout) from exc
@@ -408,6 +409,42 @@ class ScenarioTrial:
         finally:
             timing.finished_at = datetime.now(timezone.utc)
             self._result.execute = timing
+
+    async def _run_phase_script(
+        self, phase: ScenarioPhase, env: dict[str, str], timeout: float
+    ) -> ExecResult:
+        """Run the phase script, keeping the runner a Lake Formation admin during deploy."""
+        watcher = self._lakeformation_watcher() if phase == ScenarioPhase.DEPLOY else None
+        if watcher is None:
+            return await self._container.run_phase(phase, env=env, timeout_sec=timeout)
+        stop = asyncio.Event()
+        watch_task = asyncio.create_task(watcher.watch(stop))
+        deploy_failed = True
+        try:
+            exec_result = await self._container.run_phase(phase, env=env, timeout_sec=timeout)
+            deploy_failed = exec_result.exit_code != 0
+            return exec_result
+        finally:
+            stop.set()
+            await asyncio.gather(watch_task, return_exceptions=True)
+            try:
+                await asyncio.to_thread(watcher.report, deploy_failed=deploy_failed)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Lake Formation admin report failed: %s", exc)
+
+    def _lakeformation_watcher(self) -> RunnerAdminWatcher | None:
+        """A watcher in preexisting mode, else None."""
+        active = active_account_config()
+        if active is None or not self._config.account_mapping:
+            return None
+        return RunnerAdminWatcher(
+            lambda account_id: self._cred_provider.get_session_for_account(
+                account_id, ORG_ACCESS_ROLE, build_session_name("session")
+            ),
+            self._config.account_mapping.values(),
+            self._scenario.manifest.scenario.regions,
+            active[0].runner_role,
+        )
 
     def _build_phase_env(self) -> dict[str, str]:
         """Build the phase's account-id env vars.
