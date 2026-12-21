@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import enum
+import logging
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
 
@@ -45,6 +46,7 @@ class AdminCheck:
     region: str
     state: AdminState
     error: str | None = None
+    org_admin: bool = False
 
 
 def _role_arn(account_id: str, role_name: str) -> str:
@@ -70,7 +72,9 @@ def ensure_runner_admin(
         settings = client.get_data_lake_settings()["DataLakeSettings"]
         admins = _admin_arns(settings)
         if runner_arn in admins:
-            return AdminCheck(account_id, region, AdminState.ALREADY_ADMIN)
+            return AdminCheck(
+                account_id, region, AdminState.ALREADY_ADMIN, org_admin=org_arn in admins
+            )
         if org_arn not in admins:
             return AdminCheck(account_id, region, AdminState.NOT_GOVERNED)
         settings["DataLakeAdmins"] = [
@@ -88,7 +92,7 @@ def ensure_runner_admin(
         )
     except BotoCoreError as exc:
         return AdminCheck(account_id, region, AdminState.FAILED, f"{type(exc).__name__}: {exc}")
-    return AdminCheck(account_id, region, AdminState.ADDED)
+    return AdminCheck(account_id, region, AdminState.ADDED, org_admin=True)
 
 
 class RunnerAdminWatcher:
@@ -112,6 +116,7 @@ class RunnerAdminWatcher:
         self._sessions: dict[str, tuple[boto3.Session, str]] = {}
         self._last: dict[tuple[str, str], AdminCheck] = {}
         self._added: set[tuple[str, str]] = set()
+        self._governed: set[tuple[str, str]] = set()
         self._reported_failures: set[tuple[str, str, str]] = set()
 
     def _session(self, account_id: str) -> tuple[boto3.Session, str]:
@@ -149,6 +154,8 @@ class RunnerAdminWatcher:
     def _record(self, check: AdminCheck) -> None:
         key = (check.account_id, check.region)
         self._last[key] = check
+        if check.org_admin:
+            self._governed.add(key)
         if check.state is AdminState.ADDED:
             again = key in self._added
             self._added.add(key)
@@ -166,13 +173,15 @@ class RunnerAdminWatcher:
             failure = (check.account_id, check.region, check.error or "")
             if failure not in self._reported_failures:
                 self._reported_failures.add(failure)
-                logger.warning(
-                    "Lake Formation %s/%s: could not check or add %s as a data-lake admin "
-                    "(%s). Will retry every %.0fs while deploy runs.",
+                logger.log(
+                    logging.WARNING if key in self._governed else logging.INFO,
+                    "Lake Formation %s/%s: could not read or update the data-lake settings "
+                    "(%s), so it is unknown whether %s is an admin here. Will retry every "
+                    "%.0fs while deploy runs.",
                     check.account_id,
                     check.region,
-                    self._runner_role,
                     check.error,
+                    self._runner_role,
                     self._poll_interval_sec,
                 )
 
@@ -186,39 +195,52 @@ class RunnerAdminWatcher:
                 continue
 
     def report(self, *, deploy_failed: bool) -> list[AdminCheck]:
-        """Check once more after deploy and log where the runner is still not an admin.
+        """Check once more after deploy and log where the runner may not have been an admin.
 
-        Returns the account/regions where the scenario governs Lake Formation and the
-        runner is still not an admin.
+        Only account/regions where the scenario named the org access role as a data-lake
+        admin during deploy are reported. Returns their problem checks: unknown (the
+        settings could not be read) or re-added at the end (the runner was missing).
         """
         final = self.check_once()
-        missing = [c for c in final if c.state is AdminState.FAILED]
-        for check in missing:
-            message = (
-                "Lake Formation %s/%s: %s is still not a data-lake admin after deploy (%s). "
-                "Setup scripts that grant or revoke Lake Formation permissions fail as this "
-                "role with AccessDeniedException ('Resource does not exist or requester is "
-                "not authorized'). %s needs lakeformation:GetDataLakeSettings and "
-                "lakeformation:PutDataLakeSettings in this account, or the scenario has to "
-                "name it as a data-lake admin."
-            )
-            args = (
-                check.account_id,
-                check.region,
-                self._runner_role,
-                check.error,
-                self._runner_role,
-            )
-            if deploy_failed:
-                logger.error(message, *args)
-            else:
-                logger.warning(message, *args)
-        if self._added and not missing:
-            regions = ", ".join(f"{a}/{r}" for a, r in sorted(self._added))
+        level = logging.ERROR if deploy_failed else logging.WARNING
+        problems: list[AdminCheck] = []
+        for check in final:
+            if (check.account_id, check.region) not in self._governed:
+                continue
+            if check.state is AdminState.FAILED:
+                problems.append(check)
+                logger.log(
+                    level,
+                    "Lake Formation %s/%s: unknown whether %s is a data-lake admin after "
+                    "deploy, because the settings could not be read (%s). The scenario made "
+                    "%s an admin here. If setup scripts failed with AccessDeniedException "
+                    "('Resource does not exist or requester is not authorized'), %s was "
+                    "likely not an admin: it needs lakeformation:GetDataLakeSettings and "
+                    "lakeformation:PutDataLakeSettings in this account.",
+                    check.account_id,
+                    check.region,
+                    self._runner_role,
+                    check.error,
+                    ORG_ACCESS_ROLE,
+                    self._runner_role,
+                )
+            elif check.state is AdminState.ADDED:
+                problems.append(check)
+                logger.log(
+                    level,
+                    "Lake Formation %s/%s: %s was not a data-lake admin at the end of deploy "
+                    "(the settings were overwritten) and was re-added now. Setup scripts that "
+                    "ran while it was missing may have failed with AccessDeniedException.",
+                    check.account_id,
+                    check.region,
+                    self._runner_role,
+                )
+        if self._governed and not problems:
+            regions = ", ".join(f"{a}/{r}" for a, r in sorted(self._governed))
             logger.info(
                 "Lake Formation: %s is a data-lake admin where the scenario governs Lake "
                 "Formation (%s).",
                 self._runner_role,
                 regions,
             )
-        return missing
+        return problems

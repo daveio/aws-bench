@@ -166,23 +166,59 @@ def test_watcher_turns_a_session_failure_into_failed_checks():
     assert checks[0].error == "no session: cannot assume runner"
 
 
-def test_report_after_failed_deploy_explains_the_access_denied_at_error(caplog):
+def test_report_after_failed_deploy_calls_an_unreadable_governed_region_unknown(caplog):
     client = MagicMock()
-    client.get_data_lake_settings.side_effect = _access_denied("GetDataLakeSettings")
+    client.get_data_lake_settings.side_effect = [
+        {"DataLakeSettings": {"DataLakeAdmins": [{"DataLakePrincipalIdentifier": ORG_ARN}]}},
+        _access_denied("GetDataLakeSettings"),
+    ]
     caplog.set_level(logging.INFO, logger=MODULE)
 
     with patch(f"{MODULE}.build_client", return_value=client):
-        missing = RunnerAdminWatcher(lambda _a: MagicMock(), [ACCOUNT], [REGION], RUNNER).report(
-            deploy_failed=True
-        )
+        watcher = RunnerAdminWatcher(lambda _a: MagicMock(), [ACCOUNT], [REGION], RUNNER)
+        watcher.check_once()
+        problems = watcher.report(deploy_failed=True)
 
-    assert [c.region for c in missing] == [REGION]
+    assert [(c.region, c.state) for c in problems] == [(REGION, AdminState.FAILED)]
     errors = [r for r in caplog.records if r.levelno == logging.ERROR]
     assert len(errors) == 1
     text = errors[0].getMessage()
-    assert f"{ACCOUNT}/{REGION}" in text
+    assert f"{ACCOUNT}/{REGION}: unknown whether {RUNNER} is a data-lake admin" in text
     assert "AccessDeniedException" in text
     assert "lakeformation:PutDataLakeSettings" in text
+
+
+def test_report_ignores_failures_in_regions_the_scenario_does_not_govern(caplog):
+    client = MagicMock()
+    client.get_data_lake_settings.side_effect = ClientError(
+        {"Error": {"Code": "ThrottlingException", "Message": "slow down"}}, "GetDataLakeSettings"
+    )
+    caplog.set_level(logging.INFO, logger=MODULE)
+
+    with patch(f"{MODULE}.build_client", return_value=client):
+        watcher = RunnerAdminWatcher(lambda _a: MagicMock(), [ACCOUNT], ["eu-west-1"], RUNNER)
+        watcher.check_once()
+        problems = watcher.report(deploy_failed=True)
+
+    assert problems == []
+    assert all(r.levelno == logging.INFO for r in caplog.records)
+    assert "unknown whether" in caplog.records[0].getMessage()
+
+
+def test_report_flags_a_governed_region_where_the_runner_was_missing_at_the_end(session, caplog):
+    _write_admins(session, ORG_ARN)
+    watcher = _watcher(session)
+    watcher.check_once()
+    _write_admins(session, ORG_ARN)
+    caplog.set_level(logging.INFO, logger=MODULE)
+
+    problems = watcher.report(deploy_failed=False)
+
+    assert [c.state for c in problems] == [AdminState.ADDED]
+    warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert len(warnings) == 1
+    assert "was not a data-lake admin at the end of deploy" in warnings[0]
+    assert _admins(session) == [ORG_ARN, RUNNER_ARN]
 
 
 def test_report_after_successful_deploy_summarises_where_the_runner_was_added(session, caplog):
